@@ -694,7 +694,7 @@ class CompositionWorker:
                 self._last_error = f"worker({event.kind}): {type(exc).__name__}: {exc}"
                 if event.kind in ("letter", "english") and foreground_window() == event.hwnd:
                     try:
-                        send_unicode_text(event.char)
+                        send_unicode_text(event.char, target_hwnd=event.hwnd)
                     except Exception:
                         pass
                 try:
@@ -1242,7 +1242,7 @@ class CompositionWorker:
         if event.kind == "enter_commit":
             if not self._hiragana and not self._displayed_text:
                 if foreground_window() == event.hwnd:
-                    send_virtual_key(VK_RETURN)
+                    send_virtual_key(VK_RETURN, target_hwnd=event.hwnd)
                 self._reset_state()
                 return
             self._commit(allow_partial=True)
@@ -1887,9 +1887,9 @@ class CompositionWorker:
             self._sync_editor_display(hwnd, "", 0)
         elif foreground_window() == hwnd:
             if backspaces > 0:
-                send_backspaces(backspaces)
+                send_backspaces(backspaces, target_hwnd=hwnd)
             elif forward_vk is not None:
-                send_virtual_key(forward_vk)
+                send_virtual_key(forward_vk, target_hwnd=hwnd)
         if mismatch:
             self.client.clear_text()
             self._clear_context()
@@ -2138,12 +2138,13 @@ class CandidatePopup:
                     padx=padx,
                     pady=pady,
                 )
-                if not row.winfo_ismapped():
+                if not row.winfo_manager():
                     row.pack(fill="x")
             else:
                 self._row_indices[slot_idx] = -1
                 self._row_selected[slot_idx] = False
-                if row.winfo_ismapped():
+                row.configure(text="")
+                if row.winfo_manager():
                     row.pack_forget()
 
         self.window.update_idletasks()
@@ -4491,7 +4492,7 @@ class AzooKeyLiveBridge:
         self._cancel_zenzai_refresh()
         self._zenzai_profile_dirty = False
         enabled = bool(self.use_zenzai_var.get())
-        profile = self.zenzai_profile_var.get().strip()
+        profile = _sanitize_zenzai_profile(self.zenzai_profile_var.get())
         if self.runtime is not None and self.worker is not None:
             self.worker.update_zenzai_config(
                 enabled=enabled,
@@ -5405,7 +5406,7 @@ class AzooKeyLiveBridge:
         shift_direct_english = bool(self.shift_direct_english_var.get())
         self._flush_pending_zenzai_change(persist_only=True)
         use_zenzai = bool(self.use_zenzai_var.get())
-        zenzai_profile = self.zenzai_profile_var.get().strip()
+        zenzai_profile = _sanitize_zenzai_profile(self.zenzai_profile_var.get())
         zenzai_backend = self.zenzai_backend_var.get()
         self._start_zenzai_snapshot = (use_zenzai, zenzai_profile)
         threading.Thread(
@@ -5781,7 +5782,7 @@ class AzooKeyLiveBridge:
                     if snapshot is not None:
                         current_zenzai = (
                             bool(self.use_zenzai_var.get()),
-                            self.zenzai_profile_var.get().strip(),
+                            _sanitize_zenzai_profile(self.zenzai_profile_var.get()),
                         )
                         if current_zenzai != snapshot:
                             self.worker.update_zenzai_config(

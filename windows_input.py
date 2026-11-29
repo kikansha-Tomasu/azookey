@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -1623,8 +1624,9 @@ def _target_window_lost(target_hwnd: int) -> bool:
     return bool(target_hwnd) and foreground_window() != target_hwnd
 
 
-def _ensure_modifiers_released(*, include_shift: bool = False) -> None:
-    """Release held Ctrl/Alt/Win (and optionally Shift) keys before synthetic navigation/deletion."""
+@contextmanager
+def _temporarily_release_modifiers(*, include_shift: bool = False):
+    """Temporarily release held Ctrl/Alt/Win (and optionally Shift), then restore them."""
     modifier_vks: list[tuple[int, int]] = [
         (VK_LCONTROL, 0),
         (VK_RCONTROL, KEYEVENTF_EXTENDEDKEY),
@@ -1635,19 +1637,48 @@ def _ensure_modifiers_released(*, include_shift: bool = False) -> None:
     ]
     if include_shift:
         modifier_vks.extend([(VK_LSHIFT, 0), (VK_RSHIFT, KEYEVENTF_EXTENDEDKEY)])
-    inputs: list[INPUT] = []
+    held: list[tuple[int, int, int]] = []
+    has_menu_or_win = False
     for mod_vk, ext in modifier_vks:
         if user32.GetAsyncKeyState(mod_vk) & 0x8000:
             scan = int(user32.MapVirtualKeyW(mod_vk, 0) or 0)
-            inputs.append(
-                INPUT(
-                    type=INPUT_KEYBOARD,
-                    ki=KEYBDINPUT(mod_vk, scan, ext | KEYEVENTF_KEYUP, 0, APP_INJECTION_TAG),
-                )
+            held.append((mod_vk, scan, ext))
+            if mod_vk in (VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN):
+                has_menu_or_win = True
+    if not held:
+        yield
+        return
+
+    release_inputs: list[INPUT] = []
+    if has_menu_or_win:
+        # Mask Alt/Win key-up so menu bar / Start menu does not activate.
+        release_inputs.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(_VK_MENU_MASK, 0, 0, 0, APP_INJECTION_TAG)))
+        release_inputs.append(
+            INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(_VK_MENU_MASK, 0, KEYEVENTF_KEYUP, 0, APP_INJECTION_TAG))
+        )
+    for mod_vk, scan, ext in held:
+        release_inputs.append(
+            INPUT(
+                type=INPUT_KEYBOARD,
+                ki=KEYBDINPUT(mod_vk, scan, ext | KEYEVENTF_KEYUP, 0, APP_INJECTION_TAG),
             )
-    if inputs:
-        _send_inputs(inputs)
-        time.sleep(0.004)
+        )
+    _send_inputs(release_inputs)
+    time.sleep(0.004)
+    try:
+        yield
+    finally:
+        restore_inputs = [
+            INPUT(
+                type=INPUT_KEYBOARD,
+                ki=KEYBDINPUT(mod_vk, scan, ext, 0, APP_INJECTION_TAG),
+            )
+            for mod_vk, scan, ext in held
+        ]
+        try:
+            _send_inputs(restore_inputs)
+        except Exception:
+            pass
 
 
 def send_virtual_keys(vk: int, count: int, *, target_hwnd: int = 0) -> None:
@@ -1655,26 +1686,26 @@ def send_virtual_keys(vk: int, count: int, *, target_hwnd: int = 0) -> None:
         return
     if _target_window_lost(target_hwnd):
         return
-    _ensure_modifiers_released(include_shift=False)
     scan_code = int(user32.MapVirtualKeyW(vk, 0) or 0)
     ext_flag = KEYEVENTF_EXTENDEDKEY if vk in _EXTENDED_VKS else 0
-    for index in range(count):
-        if _target_window_lost(target_hwnd):
-            return
-        _send_inputs(
-            [
-                INPUT(
-                    type=INPUT_KEYBOARD,
-                    ki=KEYBDINPUT(vk, scan_code, ext_flag, 0, APP_INJECTION_TAG),
-                ),
-                INPUT(
-                    type=INPUT_KEYBOARD,
-                    ki=KEYBDINPUT(vk, scan_code, ext_flag | KEYEVENTF_KEYUP, 0, APP_INJECTION_TAG),
-                ),
-            ]
-        )
-        if index + 1 < count:
-            time.sleep(0.004)
+    with _temporarily_release_modifiers(include_shift=False):
+        for index in range(count):
+            if _target_window_lost(target_hwnd):
+                return
+            _send_inputs(
+                [
+                    INPUT(
+                        type=INPUT_KEYBOARD,
+                        ki=KEYBDINPUT(vk, scan_code, ext_flag, 0, APP_INJECTION_TAG),
+                    ),
+                    INPUT(
+                        type=INPUT_KEYBOARD,
+                        ki=KEYBDINPUT(vk, scan_code, ext_flag | KEYEVENTF_KEYUP, 0, APP_INJECTION_TAG),
+                    ),
+                ]
+            )
+            if index + 1 < count:
+                time.sleep(0.004)
 
 
 def _ensure_shift_released() -> None:
@@ -1755,25 +1786,25 @@ def send_backspaces(count: int, *, target_hwnd: int = 0) -> None:
         return
     if _target_window_lost(target_hwnd):
         return
-    _ensure_modifiers_released(include_shift=False)
     scan_code = int(user32.MapVirtualKeyW(VK_BACK, 0) or 0x0E)
-    for index in range(count):
-        if _target_window_lost(target_hwnd):
-            return
-        _send_inputs(
-            [
-                INPUT(
-                    type=INPUT_KEYBOARD,
-                    ki=KEYBDINPUT(VK_BACK, scan_code, 0, 0, APP_INJECTION_TAG),
-                ),
-                INPUT(
-                    type=INPUT_KEYBOARD,
-                    ki=KEYBDINPUT(VK_BACK, scan_code, KEYEVENTF_KEYUP, 0, APP_INJECTION_TAG),
-                ),
-            ]
-        )
-        if index + 1 < count:
-            time.sleep(0.004)
+    with _temporarily_release_modifiers(include_shift=False):
+        for index in range(count):
+            if _target_window_lost(target_hwnd):
+                return
+            _send_inputs(
+                [
+                    INPUT(
+                        type=INPUT_KEYBOARD,
+                        ki=KEYBDINPUT(VK_BACK, scan_code, 0, 0, APP_INJECTION_TAG),
+                    ),
+                    INPUT(
+                        type=INPUT_KEYBOARD,
+                        ki=KEYBDINPUT(VK_BACK, scan_code, KEYEVENTF_KEYUP, 0, APP_INJECTION_TAG),
+                    ),
+                ]
+            )
+            if index + 1 < count:
+                time.sleep(0.004)
 
 
 def replace_unicode_text(old_text: str, new_text: str, *, target_hwnd: int = 0) -> None:
@@ -2001,8 +2032,8 @@ class KeyboardHook:
                                 self.events.put(InputEvent("detach_commit", fg, seq=detach_seq))
                             elif self.try_clear_context():
                                 self.events.put(InputEvent("clear_context", fg))
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_error = f"mouse_hook: {type(exc).__name__}: {exc}"
         return user32.CallNextHookEx(self._mouse_hook, code, message, pointer)
 
     def _active_passthrough_barrier_locked(self) -> threading.Event | None:

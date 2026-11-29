@@ -451,7 +451,8 @@ def diagnose_backend(engine_dir: str | Path, backend: str) -> BackendDiagnostic:
 
     backend_dir = folder / f"llama_{normalized}"
     sys_dirs = _system_dll_dirs()
-    has_nvidia_driver = _find_dll_dir(_CUDA_DRIVER_DLL, sys_dirs) is not None
+    sys_driver_dir = _find_dll_dir(_CUDA_DRIVER_DLL, sys_dirs)
+    has_nvidia_driver = sys_driver_dir is not None
 
     required_engine = ("llama.dll", "ggml.dll", "ggml-base.dll")
     try:
@@ -604,7 +605,16 @@ def diagnose_backend(engine_dir: str | Path, backend: str) -> BackendDiagnostic:
             reason=reason,
         )
 
-    cuda_ok, cuda_reason = _probe_cuda_device(driver_extra_dir)
+    system32 = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32"
+    try:
+        system32_norm = os.path.normcase(str(system32.resolve()))
+    except OSError:
+        system32_norm = os.path.normcase(str(system32))
+    probe_driver_dir = driver_extra_dir
+    if probe_driver_dir is None and sys_driver_dir is not None:
+        if os.path.normcase(str(sys_driver_dir)) != system32_norm:
+            probe_driver_dir = sys_driver_dir
+    cuda_ok, cuda_reason = _probe_cuda_device(probe_driver_dir)
     if not cuda_ok:
         return BackendDiagnostic(
             backend="cuda",

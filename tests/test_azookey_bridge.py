@@ -392,21 +392,29 @@ class WindowsInputTests(unittest.TestCase):
             windows_input.send_unicode_text("ab", target_hwnd=100)
             self.assertEqual(send_mock.call_count, 1)
 
-    def test_ensure_modifiers_released_releases_held_ctrl(self) -> None:
+    def test_temporarily_release_modifiers_releases_and_restores_ctrl_and_masks_alt(self) -> None:
         def _fake_key_state(vk: int) -> int:
-            return 0x8000 if vk == windows_input.VK_LCONTROL else 0
+            return 0x8000 if vk in (windows_input.VK_LCONTROL, windows_input.VK_LMENU) else 0
 
         with (
             mock.patch.object(windows_input.user32, "GetAsyncKeyState", side_effect=_fake_key_state),
             mock.patch.object(windows_input, "_send_inputs") as send_mock,
             mock.patch.object(windows_input.time, "sleep"),
         ):
-            windows_input._ensure_modifiers_released()
-            send_mock.assert_called_once()
-            sent_inputs = send_mock.call_args[0][0]
-            self.assertEqual(len(sent_inputs), 1)
-            self.assertEqual(sent_inputs[0].ki.wVk, windows_input.VK_LCONTROL)
-            self.assertTrue(sent_inputs[0].ki.dwFlags & windows_input.KEYEVENTF_KEYUP)
+            with windows_input._temporarily_release_modifiers():
+                pass
+            self.assertEqual(send_mock.call_count, 2)
+            release_inputs = send_mock.call_args_list[0][0][0]
+            restore_inputs = send_mock.call_args_list[1][0][0]
+            # First call masks Alt and releases LCONTROL + LMENU.
+            self.assertEqual(release_inputs[0].ki.wVk, windows_input._VK_MENU_MASK)
+            released_vks = [inp.ki.wVk for inp in release_inputs[2:]]
+            self.assertEqual(released_vks, [windows_input.VK_LCONTROL, windows_input.VK_LMENU])
+            self.assertTrue(all(inp.ki.dwFlags & windows_input.KEYEVENTF_KEYUP for inp in release_inputs[2:]))
+            # Second call restores LCONTROL + LMENU down.
+            restored_vks = [inp.ki.wVk for inp in restore_inputs]
+            self.assertEqual(restored_vks, [windows_input.VK_LCONTROL, windows_input.VK_LMENU])
+            self.assertTrue(all(not (inp.ki.dwFlags & windows_input.KEYEVENTF_KEYUP) for inp in restore_inputs))
 
     def test_set_active_false_does_not_drop_in_flight_swallowed_keyup(self) -> None:
         hook = windows_input.KeyboardHook(queue.Queue())
