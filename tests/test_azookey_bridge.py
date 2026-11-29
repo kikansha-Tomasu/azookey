@@ -213,6 +213,24 @@ class CompositionWorkerTests(unittest.TestCase):
         self.assertEqual(worker._cursor_offset, -1)
         self.assertEqual(client.moved_offsets, [])
 
+    def test_pop_matching_event_coalesces_and_stashes_non_matching(self) -> None:
+        client = _FakeClient()
+        hook = _FakeHook()
+        ui_events: queue.Queue[tuple[str, object]] = queue.Queue()
+        events: queue.Queue = queue.Queue()
+        worker = app.CompositionWorker(client, hook, ui_events, events)
+        e1 = windows_input.InputEvent("letter", 100, "a", seq=10)
+        e2 = windows_input.InputEvent("commit", 100, seq=11)
+        events.put(e1)
+        events.put(e2)
+
+        popped = worker._pop_matching_event(lambda q: q.kind == "letter")
+        self.assertEqual(popped, e1)
+        self.assertEqual(worker._active_event_seq, 10)
+        self.assertIsNone(worker._pop_matching_event(lambda q: q.kind == "letter"))
+        self.assertTrue(worker._has_pending_event)
+        self.assertEqual(worker._next_event(), e2)
+
 
 class AzooKeyClientTests(unittest.TestCase):
     def test_null_candidates_pointer_returns_empty_composition(self) -> None:

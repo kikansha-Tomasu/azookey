@@ -547,6 +547,11 @@ class CompositionWorker:
         self._active_event_seq = 0
         self._session_seq = 0
         self._max_seq = 0
+        self._last_error = ""
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
 
     def set_shift_direct_english(self, enabled: bool) -> None:
         self._shift_direct_english = bool(enabled)
@@ -571,6 +576,22 @@ class CompositionWorker:
             self._pending_event = None
             return event
         return self.events.get()
+
+    def _pop_matching_event(self, predicate) -> InputEvent | None:
+        """Pop the next queued InputEvent if it satisfies *predicate*, otherwise stash it."""
+        if self._has_pending_event:
+            return None
+        try:
+            queued = self.events.get_nowait()
+        except queue.Empty:
+            return None
+        if isinstance(queued, InputEvent) and predicate(queued):
+            if queued.seq:
+                self._track_event_seq(queued.seq)
+            return queued
+        self._pending_event = queued
+        self._has_pending_event = True
+        return None
 
     def _update_context(self, committed: str) -> None:
         if not committed:
@@ -670,6 +691,7 @@ class CompositionWorker:
             try:
                 self._handle(event)
             except Exception as exc:
+                self._last_error = f"worker({event.kind}): {type(exc).__name__}: {exc}"
                 if event.kind in ("letter", "english") and foreground_window() == event.hwnd:
                     try:
                         send_unicode_text(event.char)
@@ -1368,25 +1390,17 @@ class CompositionWorker:
                 self._selecting = False
                 self.hook.mark_selecting(False, seq=self._active_event_seq)
                 self._ascii_insert(event.raw_char or event.char)
-                while not self._has_pending_event:
-                    try:
-                        queued = self.events.get_nowait()
-                    except queue.Empty:
-                        break
-                    if (
-                        isinstance(queued, InputEvent)
-                        and queued.kind == "letter"
-                        and queued.hwnd == event.hwnd
-                        and queued.completed is None
-                        and not (queued.char in _AUTO_COMMIT_CHARS and not queued.raw_char)
-                    ):
-                        if queued.seq:
-                            self._track_event_seq(queued.seq)
-                        self._ascii_insert(queued.raw_char or queued.char)
-                    else:
-                        self._pending_event = queued
-                        self._has_pending_event = True
-                        break
+                while (
+                    queued := self._pop_matching_event(
+                        lambda q: (
+                            q.kind == "letter"
+                            and q.hwnd == event.hwnd
+                            and q.completed is None
+                            and not (q.char in _AUTO_COMMIT_CHARS and not q.raw_char)
+                        )
+                    )
+                ) is not None:
+                    self._ascii_insert(queued.raw_char or queued.char)
                 self._set_ascii_direct_candidates()
                 self._show(event.hwnd, self._raw_input)
                 return
@@ -1403,37 +1417,29 @@ class CompositionWorker:
                     self._reset_state()
                 else:
                     if foreground_window() == event.hwnd:
-                        send_unicode_text(event.char)
+                        send_unicode_text(event.char, target_hwnd=event.hwnd)
                     self._update_context(event.char)
                     self._reset_state()
                 return
             self._selecting = False
             self.hook.mark_selecting(False, seq=self._active_event_seq)
             self._append_letter_raw(event.char, raw_char=event.raw_char)
-            while not self._has_pending_event:
-                try:
-                    queued = self.events.get_nowait()
-                except queue.Empty:
-                    break
-                if (
-                    isinstance(queued, InputEvent)
-                    and queued.kind == "letter"
-                    and queued.hwnd == event.hwnd
-                    and queued.completed is None
-                    and queued.char not in _AUTO_COMMIT_CHARS
-                    and not (
-                        self._shift_direct_english
-                        and queued.char.isascii()
-                        and queued.char.isupper()
+            while (
+                queued := self._pop_matching_event(
+                    lambda q: (
+                        q.kind == "letter"
+                        and q.hwnd == event.hwnd
+                        and q.completed is None
+                        and q.char not in _AUTO_COMMIT_CHARS
+                        and not (
+                            self._shift_direct_english
+                            and q.char.isascii()
+                            and q.char.isupper()
+                        )
                     )
-                ):
-                    if queued.seq:
-                        self._track_event_seq(queued.seq)
-                    self._append_letter_raw(queued.char, raw_char=queued.raw_char)
-                else:
-                    self._pending_event = queued
-                    self._has_pending_event = True
-                    break
+                )
+            ) is not None:
+                self._append_letter_raw(queued.char, raw_char=queued.raw_char)
             if _has_non_n_incomplete_romaji(self._hiragana, self._cursor_offset):
                 preview = self._preview_for_incomplete_romaji()
                 self._show(event.hwnd, preview)
@@ -1457,24 +1463,15 @@ class CompositionWorker:
                 return
             if self._ascii_direct:
                 raw_text = self._ascii_remove_backspace()
-                while raw_text and self._cursor_offset > -len(raw_text) and not self._has_pending_event:
-                    try:
-                        queued = self.events.get_nowait()
-                    except queue.Empty:
-                        break
-                    if (
-                        isinstance(queued, InputEvent)
-                        and queued.kind == "backspace"
-                        and queued.hwnd == event.hwnd
-                        and queued.completed is None
-                    ):
-                        if queued.seq:
-                            self._track_event_seq(queued.seq)
-                        raw_text = self._ascii_remove_backspace()
-                    else:
-                        self._pending_event = queued
-                        self._has_pending_event = True
-                        break
+                while (
+                    raw_text
+                    and self._cursor_offset > -len(raw_text)
+                    and self._pop_matching_event(
+                        lambda q: q.kind == "backspace" and q.hwnd == event.hwnd and q.completed is None
+                    )
+                    is not None
+                ):
+                    raw_text = self._ascii_remove_backspace()
                 if not raw_text:
                     if self._displayed_text:
                         self._sync_editor_display(event.hwnd, "", 0)
@@ -1484,24 +1481,15 @@ class CompositionWorker:
                 self._show(event.hwnd, raw_text)
                 return
             hiragana = self._remove_one_step()
-            while hiragana and self._cursor_offset > -len(hiragana) and not self._has_pending_event:
-                try:
-                    queued = self.events.get_nowait()
-                except queue.Empty:
-                    break
-                if (
-                    isinstance(queued, InputEvent)
-                    and queued.kind == "backspace"
-                    and queued.hwnd == event.hwnd
-                    and queued.completed is None
-                ):
-                    if queued.seq:
-                        self._track_event_seq(queued.seq)
-                    hiragana = self._remove_one_step()
-                else:
-                    self._pending_event = queued
-                    self._has_pending_event = True
-                    break
+            while (
+                hiragana
+                and self._cursor_offset > -len(hiragana)
+                and self._pop_matching_event(
+                    lambda q: q.kind == "backspace" and q.hwnd == event.hwnd and q.completed is None
+                )
+                is not None
+            ):
+                hiragana = self._remove_one_step()
             if not hiragana:
                 if self._displayed_text:
                     self._sync_editor_display(event.hwnd, "", 0)
@@ -1532,24 +1520,15 @@ class CompositionWorker:
                 return
             if self._ascii_direct:
                 raw_text = self._ascii_remove_delete()
-                while raw_text and self._cursor_offset < 0 and not self._has_pending_event:
-                    try:
-                        queued = self.events.get_nowait()
-                    except queue.Empty:
-                        break
-                    if (
-                        isinstance(queued, InputEvent)
-                        and queued.kind == "delete"
-                        and queued.hwnd == event.hwnd
-                        and queued.completed is None
-                    ):
-                        if queued.seq:
-                            self._track_event_seq(queued.seq)
-                        raw_text = self._ascii_remove_delete()
-                    else:
-                        self._pending_event = queued
-                        self._has_pending_event = True
-                        break
+                while (
+                    raw_text
+                    and self._cursor_offset < 0
+                    and self._pop_matching_event(
+                        lambda q: q.kind == "delete" and q.hwnd == event.hwnd and q.completed is None
+                    )
+                    is not None
+                ):
+                    raw_text = self._ascii_remove_delete()
                 if not raw_text:
                     if self._displayed_text:
                         self._sync_editor_display(event.hwnd, "", 0)
@@ -1559,24 +1538,16 @@ class CompositionWorker:
                 self._show(event.hwnd, raw_text)
                 return
             hiragana, did_delete = self._delete_one_step()
-            while did_delete and hiragana and self._cursor_offset < 0 and not self._has_pending_event:
-                try:
-                    queued = self.events.get_nowait()
-                except queue.Empty:
-                    break
-                if (
-                    isinstance(queued, InputEvent)
-                    and queued.kind == "delete"
-                    and queued.hwnd == event.hwnd
-                    and queued.completed is None
-                ):
-                    if queued.seq:
-                        self._track_event_seq(queued.seq)
-                    hiragana, did_delete = self._delete_one_step()
-                else:
-                    self._pending_event = queued
-                    self._has_pending_event = True
-                    break
+            while (
+                did_delete
+                and hiragana
+                and self._cursor_offset < 0
+                and self._pop_matching_event(
+                    lambda q: q.kind == "delete" and q.hwnd == event.hwnd and q.completed is None
+                )
+                is not None
+            ):
+                hiragana, did_delete = self._delete_one_step()
             if not hiragana:
                 if self._displayed_text:
                     self._sync_editor_display(event.hwnd, "", 0)
@@ -1611,24 +1582,12 @@ class CompositionWorker:
                 return max(-length, min(0, current + delta))
 
             new_offset = _next_offset(event.char, self._cursor_offset, len(self._hiragana))
-            while not self._has_pending_event:
-                try:
-                    queued = self.events.get_nowait()
-                except queue.Empty:
-                    break
-                if (
-                    isinstance(queued, InputEvent)
-                    and queued.kind == "move_cursor"
-                    and queued.hwnd == event.hwnd
-                    and queued.completed is None
-                ):
-                    if queued.seq:
-                        self._track_event_seq(queued.seq)
-                    new_offset = _next_offset(queued.char, new_offset, len(self._hiragana))
-                else:
-                    self._pending_event = queued
-                    self._has_pending_event = True
-                    break
+            while (
+                queued := self._pop_matching_event(
+                    lambda q: q.kind == "move_cursor" and q.hwnd == event.hwnd and q.completed is None
+                )
+            ) is not None:
+                new_offset = _next_offset(queued.char, new_offset, len(self._hiragana))
 
             step = new_offset - self._cursor_offset
             if step != 0:
@@ -4418,6 +4377,10 @@ class AzooKeyLiveBridge:
         ]
         if self.runtime and self.runtime.fallback_reason:
             lines.append(f"フォールバック理由: {self.runtime.fallback_reason}")
+        if self.worker and self.worker.last_error:
+            lines.append(f"直近ワーカーエラー: {self.worker.last_error}")
+        if self.hook and getattr(self.hook, "last_error", ""):
+            lines.append(f"直近フックエラー: {self.hook.last_error}")
         if self.preview.get():
             lines.append(self.preview.get())
         try:

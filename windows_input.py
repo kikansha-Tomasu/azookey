@@ -1935,17 +1935,17 @@ class KeyboardHook:
         self._passthrough_barrier: threading.Event | None = None
         self._pending_passthrough_restore: tuple[threading.Event, int] | None = None
         self._startup_error: Exception | None = None
+        self._last_error = ""
         self._last_toggle_time = 0.0
         self._composing_hwnd = 0
         self._visible_candidate_count = 0
 
+    @property
+    def last_error(self) -> str:
+        return self._last_error
+
     def current_input_seq(self) -> int:
         with self._state_lock:
-            return self._input_seq
-
-    def _bump_input_seq(self) -> int:
-        with self._state_lock:
-            self._input_seq += 1
             return self._input_seq
 
     def _clear_composing_locked(self) -> None:
@@ -2681,7 +2681,8 @@ class KeyboardHook:
             if vk in _CONTEXT_RESET_VKS and self.active.is_set() and self.try_clear_context():
                 self.events.put(InputEvent("clear_context", hwnd))
             return user32.CallNextHookEx(self._hook, code, message, pointer)
-        except Exception:
+        except Exception as exc:
+            self._last_error = f"keyboard_hook: {type(exc).__name__}: {exc}"
             return user32.CallNextHookEx(self._hook, code, message, pointer)
 
     def _enqueue_composing_action(
